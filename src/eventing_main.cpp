@@ -117,7 +117,10 @@ int loadDAT(cmd_line::ArgFuncParamType params)
     ifstream f(params[0]);
     if (!f.is_open())
     {
-        throw std::runtime_error("File (" + params[0] + ") not found!");
+        logs_err("DAT file (%s) not found, rollup devices will be taken from "
+                 "'rollup_device' in event info.\n",
+                 params[0].c_str());
+        return 0;
     }
 
     configuration.dat = params[0];
@@ -224,7 +227,9 @@ static cmd_line::CmdLineArgs cmdLineArgs = {
          return 0;
      }},
     {"-d", "--dat", cmd_line::OptFlag::overwrite, "<file>",
-     cmd_line::ActFlag::mandatory, "Device Association Tree filename.",
+     cmd_line::ActFlag::normal,
+     "Device Association Tree filename (optional). If omitted or not "
+     "found, rollup devices are taken from 'rollup_device' in event info.",
      loadDAT},
     {"-e", "--event-info", cmd_line::OptFlag::overwrite, "<file>",
      cmd_line::ActFlag::mandatory, "Event Info List filename.", loadEvents},
@@ -414,6 +419,11 @@ int main(int argc, char* argv[])
     }
     else if (eventing::configuration.diagnosticsModeOptSet)
     {
+        if (eventing::configuration.dat.empty())
+        {
+            logs_err("Diagnostics mode requires a DAT file (-d)!\n");
+            return 1;
+        }
         try
         {
             return diagnostics::run(eventing::configuration.dat,
