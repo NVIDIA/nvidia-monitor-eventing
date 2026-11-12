@@ -187,8 +187,12 @@ class DeviceStatusHandler : public EventHandler
         }
 
         log_dbg("(%s)Needs DeviceStatus evaluation.\n", errorId);
-        auto names = lookupRollupDeviceId(eventing::profile::deviceAssociation,
-                                          event.device);
+        nlohmann::json names = nlohmann::json::array();
+        if (!eventing::profile::deviceAssociation.empty())
+        {
+            names = lookupRollupDeviceId(eventing::profile::deviceAssociation,
+                                         event.device);
+        }
         if (names.empty() && !event.rollupDevicePattern.empty())
         {
             names = getRollupDeviceEntry(event);
