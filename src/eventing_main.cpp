@@ -576,6 +576,29 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+#ifdef EVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM
+    // Must complete before any thread can handle events, otherwise the
+    // default OK status can overwrite health already published for a device
+    try
+    {
+        if (tal::TelemetryAggregator::namespaceInit(tal::ProcessType::Producer,
+                                                    "nvidia-monitor-eventing"))
+        {
+            logs_err(
+                "Initialized shared memory for producer service nvidia-monitor-eventing");
+        }
+        auto& talInstance = event_tal::TalHealthMRD::getInstance();
+        talInstance.initializeSharedMemory(eventing::profile::deviceAssociation,
+                                           eventing::profile::eventMap);
+    }
+    catch (const std::exception& e)
+    {
+        shortlogs_err(<< "Exception caught while initializing shared memory: "
+                      << e.what());
+        return -1;
+    }
+#endif
+
     // event_info::printMap(eventing::profile::eventMap);
 
     // Register event handlers
@@ -731,19 +754,6 @@ int main(int argc, char* argv[])
             logs_err("NOT Performing Eventing Bootup.\n");
         }
 #endif // EVENTING_FEATURE_ONLY
-
-#ifdef EVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM
-        // Initializing TAL
-        if (tal::TelemetryAggregator::namespaceInit(tal::ProcessType::Producer,
-                                                    "nvidia-monitor-eventing"))
-        {
-            logs_err(
-                "Initialized shared memory for producer service nvidia-monitor-eventing");
-        }
-        auto& talInstance = event_tal::TalHealthMRD::getInstance();
-        talInstance.initializeSharedMemory(
-            eventing::profile::deviceAssociation);
-#endif
 
         logs_err("NVIDIA Monitor and Eventing daemon is ready.\n");
         io->run();

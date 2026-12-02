@@ -352,6 +352,15 @@ class EventNode : public object::Object
      */
     void print(void) const;
 
+    /** @brief Whether the event is managed ("managed": "yes"), i.e. it
+     * updates the health of its rollup devices
+     */
+    bool isManaged() const
+    {
+        const auto managed = configEventNode.find("managed");
+        return managed != configEventNode.end() && *managed == "yes";
+    }
+
   public:
     /** @brief The copy of the original json event node **/
     nlohmann::json configEventNode;

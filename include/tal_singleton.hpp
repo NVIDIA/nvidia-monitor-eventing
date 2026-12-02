@@ -18,10 +18,14 @@
 #pragma once
 #include "data_accessor.hpp"
 #include "dbus_accessor.hpp"
+#include "device_id.hpp"
+#include "event_info.hpp"
 #include "log.hpp"
 
 #include <sdbusplus/asio/object_server.hpp>
 #include <sdbusplus/bus.hpp>
+
+#include <stdexcept>
 #ifdef EVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM
 #include <tal.hpp>
 #endif
@@ -107,6 +111,9 @@ void updateSystemHealthRollupOnSHM(std::string deviceName,
 class TalHealthMRD
 {
   public:
+    // System resources published under /health/system, and the rollup devices
+    // of managed events without 'rollup_device' if no dat.json file is loaded
+    const std::vector<std::string> systemDevices = {SHMEM_SYSTEM_DEVICES};
     // Map that stores devices to its inventory type
     std::map<std::string, updateMRDFunction> deviceToHealthUpdateMap;
     std::map<std::string, updateMRDFunction> deviceToHealthRollupUpdateMap;
@@ -124,9 +131,15 @@ class TalHealthMRD
     TalHealthMRD(const TalHealthMRD&) = delete;
     TalHealthMRD& operator=(const TalHealthMRD&) = delete;
 
-    void initializeSharedMemory(const nlohmann::json& deviceAssociation)
+    void initializeSharedMemory(const nlohmann::json& deviceAssociation,
+                                const event_info::EventMap& eventMap)
     {
-        // step 1 : find all root chassis/system devices from .dat file
+        // step 1 : find all root chassis/system devices from dat.json file, or
+        // from 'rollup_device' of event info if no dat.json file is loaded
+        if (deviceAssociation.empty())
+        {
+            addDevicesFromRollup(eventMap);
+        }
         for (const auto& [key, value] : deviceAssociation.items())
         {
             bool systemResource = false;
@@ -138,19 +151,7 @@ class TalHealthMRD
             // Iterate over the array
             for (const auto& item : value)
             {
-                std::string value = item.get<std::string>();
-                if (systemResource)
-                {
-                    deviceToHealthUpdateMap[value] = updateSystemHealthOnSHM;
-                    deviceToHealthRollupUpdateMap[value] =
-                        updateSystemHealthRollupOnSHM;
-                }
-                else
-                {
-                    deviceToHealthUpdateMap[value] = updateChassisHealthOnSHM;
-                    deviceToHealthRollupUpdateMap[value] =
-                        updateChassisHealthRollupOnSHM;
-                }
+                addDevice(item.get<std::string>(), systemResource);
             }
         }
         // step 2: initialize shared memory with default health status
@@ -167,6 +168,65 @@ class TalHealthMRD
         }
     }
 
+    void addDevice(const std::string& device, bool systemResource)
+    {
+        if (systemResource)
+        {
+            deviceToHealthUpdateMap[device] = updateSystemHealthOnSHM;
+            deviceToHealthRollupUpdateMap[device] =
+                updateSystemHealthRollupOnSHM;
+        }
+        else
+        {
+            deviceToHealthUpdateMap[device] = updateChassisHealthOnSHM;
+            deviceToHealthRollupUpdateMap[device] =
+                updateChassisHealthRollupOnSHM;
+        }
+    }
+
+    void addDevicesFromRollup(const event_info::EventMap& eventMap)
+    {
+        for (const auto& [name, events] : eventMap)
+        {
+            for (const auto& event : events)
+            {
+                if (event.rollupDevicePattern.empty() || !event.isManaged())
+                {
+                    continue;
+                }
+                std::vector<std::string> devices;
+                try
+                {
+                    devices =
+                        device_id::DeviceIdPattern(event.rollupDevicePattern)
+                            .values();
+                }
+                catch (const std::runtime_error& e)
+                {
+                    logs_err("Invalid rollup_device (%s) of event (%s): %s\n",
+                             event.rollupDevicePattern.c_str(),
+                             event.errorId.c_str(), e.what());
+                    continue;
+                }
+                for (const auto& device : devices)
+                {
+                    addDevice(device, false);
+                }
+            }
+        }
+        // Added last so that they stay system resources if also listed in
+        // 'rollup_device'
+        if (systemDevices.empty())
+        {
+            logs_wrn(
+                "No system devices, managed events without 'rollup_device' won't update any device\n");
+        }
+        for (const auto& device : systemDevices)
+        {
+            addDevice(device, true);
+        }
+    }
+
     // Initialize the MRD health for all supported redfish resources on the
     // platform
 
@@ -178,8 +238,8 @@ class TalHealthMRD
 
     bool deviceToHealthRollupUpdateMapHasKey(const std::string& key) const
     {
-        return deviceToHealthUpdateMap.find(key) !=
-               deviceToHealthUpdateMap.end();
+        return deviceToHealthRollupUpdateMap.find(key) !=
+               deviceToHealthRollupUpdateMap.end();
     }
 
     void updateDeviceHealthAndRollup(std::string deviceName,

@@ -348,3 +348,21 @@ TEST(EventInfoTest, EventInfo_loadFrom1)
     EXPECT_NO_THROW(event.getCategories());
     EXPECT_EQ(event.getCategories(), std::vector<event_info::EventCategory>{});
 }
+
+TEST(EventTest, IsManaged)
+{
+    event_info::EventNode event;
+    EXPECT_FALSE(event.isManaged());
+
+    event.configEventNode = {{"managed", "yes"}};
+    EXPECT_TRUE(event.isManaged());
+
+    event.configEventNode = {{"managed", "no"}};
+    EXPECT_FALSE(event.isManaged());
+
+    event.configEventNode = {{"managed", true}};
+    EXPECT_FALSE(event.isManaged());
+
+    event.configEventNode = {{"event", "Test"}};
+    EXPECT_FALSE(event.isManaged());
+}

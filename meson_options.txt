@@ -126,4 +126,10 @@ option(
     description: 'Use NVIDIA Shared-Memory IPC',
     value: 'enabled',
 )
+option(
+    'device-status-shmem-system-devices',
+    type: 'array',
+    value: ['Baseboard_0'],
+    description: 'System devices published under /health/system on shared memory, and the rollup devices of managed events without rollup_device, when no dat.json file',
+)
 
