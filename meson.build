@@ -68,6 +68,15 @@ if get_option('device-status-shmem').enabled()
         '-DEVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM',
         language: lang,
     )
+    shmem_system_devices = []
+    foreach device : get_option('device-status-shmem-system-devices')
+        escaped = device.replace('\\', '\\\\').replace('"', '\\"')
+        shmem_system_devices += '"' + escaped + '"'
+    endforeach
+    add_project_arguments(
+        '-DSHMEM_SYSTEM_DEVICES=' + ','.join(shmem_system_devices),
+        language: lang,
+    )
 endif
 
 
@@ -240,6 +249,11 @@ install_data(
 
 # generate the test executable
 if (get_option('tests').enabled())
+    ut_dependencies = mon_evt_dependencies + [gtest_dep, gmock_dep]
+    if get_option('device-status-shmem').enabled()
+        srcfiles_unittest += 'test/tal_singleton_test.cpp'
+        ut_dependencies += nvidia_shmem
+    endif
     ut_bin = executable(
         'eventing_unit_test',
         srcfiles_unittest + eventinglib_sources + selftestlib_sources,
@@ -248,7 +262,7 @@ if (get_option('tests').enabled())
         cpp_args: [
             '-DTEST_DATA_DIR="' + meson.current_source_dir() + '/test"',
         ],
-        dependencies: mon_evt_dependencies + [gtest_dep, gmock_dep],
+        dependencies: ut_dependencies,
     )
     test('eventing_unit_test', ut_bin)
 endif

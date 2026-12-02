@@ -144,6 +144,43 @@ inline nlohmann::json getRollupDeviceEntry(const event_info::EventNode& event)
 }
 
 /**
+ * @brief Get rollup devices of an event from dat.json, or from its
+ * 'rollup_device' if no dat.json file is loaded. Without both, the system
+ * devices defined by SHMEM_SYSTEM_DEVICES are used.
+ *
+ */
+inline nlohmann::json getRollupDeviceNames(
+    const nlohmann::json& deviceAssociation, const event_info::EventNode& event)
+{
+    const char* const device = event.device.c_str();
+#ifdef EVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM
+    if (deviceAssociation.empty() && event.rollupDevicePattern.empty())
+    {
+        const auto& systemDevices =
+            event_tal::TalHealthMRD::getInstance().systemDevices;
+        logs_dbg("dev(%s) rollup to system devices: %s.\n", device,
+                 nlohmann::json(systemDevices).dump().c_str());
+        return systemDevices;
+    }
+#endif
+    nlohmann::json names = nlohmann::json::array();
+    if (!deviceAssociation.empty())
+    {
+        names = lookupRollupDeviceId(deviceAssociation, event.device);
+    }
+    if (names.empty() && !event.rollupDevicePattern.empty())
+    {
+        names = getRollupDeviceEntry(event);
+        if (!names.empty())
+        {
+            logs_dbg("dev(%s) rollup from pattern: %s.\n", device,
+                     names.dump().c_str());
+        }
+    }
+    return names;
+}
+
+/**
  * @brief A class for update device status into devinfofs.
  *
  */
@@ -172,14 +209,7 @@ class DeviceStatusHandler : public EventHandler
 
         log_dbg("Entry process (%s:%s)\n", device, errorId);
 
-        if (event.configEventNode.count("managed") == 0)
-        {
-            log_dbg("Event (%s) is unmanaged by default, no health rollup.\n",
-                    event.errorId.c_str());
-            return eventing::RcCode::succ;
-        }
-
-        if (event.configEventNode["managed"] != "yes")
+        if (!event.isManaged())
         {
             log_dbg("Event (%s) is unmanaged, no health rollup.\n",
                     event.errorId.c_str());
@@ -187,21 +217,8 @@ class DeviceStatusHandler : public EventHandler
         }
 
         log_dbg("(%s)Needs DeviceStatus evaluation.\n", errorId);
-        nlohmann::json names = nlohmann::json::array();
-        if (!eventing::profile::deviceAssociation.empty())
-        {
-            names = lookupRollupDeviceId(eventing::profile::deviceAssociation,
-                                         event.device);
-        }
-        if (names.empty() && !event.rollupDevicePattern.empty())
-        {
-            names = getRollupDeviceEntry(event);
-            if (!names.empty())
-            {
-                logs_dbg("dev(%s) rollup from pattern: %s.\n", device,
-                         names.dump().c_str());
-            }
-        }
+        nlohmann::json names =
+            getRollupDeviceNames(eventing::profile::deviceAssociation, event);
         // names is an array of strings
         for (auto& jName : names)
         {
