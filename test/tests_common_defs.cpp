@@ -17,7 +17,15 @@
 
 #include "tests_common_defs.hpp"
 
+#include "common.hpp"
+
 using namespace nlohmann;
+
+// Defined in eventing_main.cpp, which is not linked into the unit tests
+namespace eventing::profile
+{
+nlohmann::json deviceAssociation;
+} // namespace eventing::profile
 
 std::vector<std::string> DummyObjectMapper::getSubTreePathsImpl(
     [[maybe_unused]] sdbusplus::bus::bus& bus,

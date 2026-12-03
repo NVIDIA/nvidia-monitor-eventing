@@ -20,6 +20,10 @@
 #include "dbus_accessor.hpp"
 #include "log.hpp"
 
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 #include <boost/algorithm/string.hpp>
 #include <boost/algorithm/string/split.hpp>
 #include <boost/date_time/posix_time/posix_time.hpp>
@@ -28,6 +32,7 @@
 #include <boost/interprocess/sync/file_lock.hpp>
 #include <nlohmann/json.hpp>
 
+#include <cerrno>
 #include <iostream>
 #include <thread>
 #include <unordered_map>
@@ -625,6 +630,223 @@ int writeJson2File(const std::string& filePath, const nlohmann::json& j)
     {
         logs_err("Caught an unknown error\n");
         return -5;
+    }
+    return 0;
+}
+
+namespace
+{
+
+/**
+ * @brief Lock the whole file with an open file description lock, which
+ * excludes other threads of this process as well, is not released by closing
+ * other descriptors of the file, and conflicts with the record locks of
+ * writeJson2File.
+ * @return true - locked; false - timeout or error
+ */
+bool lockFile(int fd, short type, const std::string& filePath)
+{
+    struct flock fl = {};
+    fl.l_type = type;
+    fl.l_whence = SEEK_SET;
+    auto start = std::chrono::steady_clock::now();
+    while (fcntl(fd, F_OFD_SETLK, &fl) != 0)
+    {
+        if (errno != EAGAIN && errno != EACCES)
+        {
+            logs_err("Lock %s failed, errno = %d!\n", filePath.c_str(), errno);
+            return false;
+        }
+        if (std::chrono::steady_clock::now() - start >=
+            std::chrono::milliseconds(FLOCK_TIMEOUT))
+        {
+            logs_err("Get flock of %s timeout!\n", filePath.c_str());
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+bool readFd(int fd, std::string& content)
+{
+    struct stat st = {};
+    if (fstat(fd, &st) != 0)
+    {
+        return false;
+    }
+    if (!S_ISREG(st.st_mode) || st.st_size < 0)
+    {
+        errno = EINVAL;
+        return false;
+    }
+    if (st.st_size > maxJsonFileSize)
+    {
+        errno = EFBIG;
+        return false;
+    }
+    content.resize(static_cast<std::size_t>(st.st_size));
+    std::size_t total = 0;
+    while (total < content.size())
+    {
+        ssize_t n = pread(fd, content.data() + total, content.size() - total,
+                          static_cast<off_t>(total));
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0)
+        {
+            errno = EIO;
+            return false;
+        }
+        total += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+bool writeFd(int fd, const std::string& content)
+{
+    while (ftruncate(fd, 0) != 0)
+    {
+        if (errno != EINTR)
+        {
+            return false;
+        }
+    }
+    std::size_t total = 0;
+    while (total < content.size())
+    {
+        ssize_t n = pwrite(fd, content.data() + total, content.size() - total,
+                           static_cast<off_t>(total));
+        if (n < 0)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0)
+        {
+            errno = EIO;
+            return false;
+        }
+        total += static_cast<std::size_t>(n);
+    }
+    return true;
+}
+
+/**
+ * @brief Unlock and close the descriptor on every return path. Closing alone
+ * releases the lock only after the close notification, a publisher reading
+ * the file on that notification would find the lock still held.
+ */
+struct FdGuard
+{
+    int fd;
+    bool locked = false;
+    ~FdGuard()
+    {
+        if (fd >= 0)
+        {
+            if (locked)
+            {
+                struct flock fl = {};
+                fl.l_type = F_UNLCK;
+                fl.l_whence = SEEK_SET;
+                fcntl(fd, F_OFD_SETLK, &fl);
+            }
+            close(fd);
+        }
+    }
+};
+
+} // namespace
+
+bool readJsonFile(const std::string& filePath, nlohmann::json& j)
+{
+    // Non-blocking open so a FIFO can't stall the caller
+    FdGuard guard{
+        open(filePath.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)};
+    struct stat st = {};
+    if (guard.fd < 0 || fstat(guard.fd, &st) != 0 || !S_ISREG(st.st_mode))
+    {
+        return false;
+    }
+    struct flock fl = {};
+    fl.l_type = F_RDLCK;
+    fl.l_whence = SEEK_SET;
+    if (fcntl(guard.fd, F_OFD_SETLK, &fl) != 0)
+    {
+        return false;
+    }
+    guard.locked = true;
+    std::string content;
+    if (!readFd(guard.fd, content))
+    {
+        return false;
+    }
+    j = nlohmann::json::parse(content, nullptr, false);
+    return !j.is_discarded();
+}
+
+int updateJsonFile(const std::string& filePath,
+                   const std::function<bool(nlohmann::json&)>& update)
+{
+    FdGuard guard{open(filePath.c_str(),
+                       O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644)};
+    if (guard.fd < 0)
+    {
+        logs_err("Can't open file %s, errno = %d!\n", filePath.c_str(), errno);
+        return -2;
+    }
+    if (!lockFile(guard.fd, F_WRLCK, filePath))
+    {
+        return -1;
+    }
+    guard.locked = true;
+
+    std::string content;
+    struct stat st = {};
+    if (fstat(guard.fd, &st) != 0)
+    {
+        logs_err("Stat file %s failed, errno = %d!\n", filePath.c_str(), errno);
+        return -3;
+    }
+    // An oversized file is invalid content, overwrite it instead of blocking
+    // every later update
+    if (st.st_size <= maxJsonFileSize && !readFd(guard.fd, content))
+    {
+        logs_err("Read file %s failed, errno = %d!\n", filePath.c_str(), errno);
+        return -3;
+    }
+    auto j = nlohmann::json::parse(content, nullptr, false);
+    if (j.is_discarded())
+    {
+        j = nullptr;
+    }
+    if (!update(j))
+    {
+        return 0;
+    }
+    if (!writeFd(guard.fd, j.dump(2, ' ', false,
+                                  nlohmann::json::error_handler_t::replace)))
+    {
+        logs_err("Write file %s failed, errno = %d!\n", filePath.c_str(),
+                 errno);
+        // Keep the last valid content, restoring it needs no more space than
+        // the truncate freed
+        if (!writeFd(guard.fd, content))
+        {
+            logs_err("Restore file %s failed, errno = %d!\n", filePath.c_str(),
+                     errno);
+        }
+        return -4;
     }
     return 0;
 }

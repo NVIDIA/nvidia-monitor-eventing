@@ -31,57 +31,61 @@
 #include <sdbusplus/bus.hpp>
 #include <sdbusplus/exception.hpp>
 
+#if defined(EVENTING_SERVICE_DEVICE_STATUS_FS) &&                              \
+    defined(EVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM)
+#include <sys/inotify.h>
+#include <unistd.h>
+
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/posix/stream_descriptor.hpp>
+#include <boost/asio/steady_timer.hpp>
+#endif
+
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstring>
+#include <ctime>
+#include <filesystem>
+#include <functional>
+#include <iterator>
 #include <string>
 
 namespace event_handler
 {
 
-class DeviceStatus
+inline bool isSeverity(const std::string& s)
 {
-  public:
-    struct Device
-    {
-        std::string name;
-        util::Severity Health;
-        util::Severity HealthRollup;
-    };
+    return std::find(std::begin(util::Severity::severityLookup),
+                     std::end(util::Severity::severityLookup), s) !=
+           std::end(util::Severity::severityLookup);
+}
 
-  public:
-    DeviceStatus() {}
-
-    /**
-     * @brief Get Device object from cache by device name. If not exist, create
-     * one.
-     *
-     * @param name
-     * @return Device&
-     */
-    Device& getDevice(const std::string& name)
-    {
-        for (auto& dev : _device)
-        {
-            if (dev.name == name)
-            {
-                return dev;
-            }
-        }
-
-        std::lock_guard<std::mutex> guard(_mutex);
-        Device dev{name, "OK", "OK"};
-        _device.push_back(dev);
-        return _device.back();
-    }
-
-  private:
-    std::vector<Device> _device;
-    std::mutex _mutex;
-};
+inline bool isSeverity(const nlohmann::json& j)
+{
+    return j.is_string() && isSeverity(j.get<std::string>());
+}
 
 /**
- * @brief Global cache hold all rollup device status.
+ * @brief Get Status.Health and Status.HealthRollup from devinfofs json
+ *
+ * @return true if the json holds a valid status
  */
-DeviceStatus deviceStatus;
+inline bool getDeviceStatus(const nlohmann::json& j, std::string& health,
+                            std::string& healthRollup)
+{
+    static const nlohmann::json::json_pointer healthPtr("/Status/Health");
+    static const nlohmann::json::json_pointer rollupPtr("/Status/HealthRollup");
+    if (!j.contains(healthPtr) || !isSeverity(j[healthPtr]))
+    {
+        return false;
+    }
+    health = j[healthPtr].get<std::string>();
+    healthRollup = (j.contains(rollupPtr) && isSeverity(j[rollupPtr]))
+                       ? j[rollupPtr].get<std::string>()
+                       : health;
+    return true;
+}
 
 nlohmann::json lookupRollupDeviceId(const nlohmann::json& deviceAssociation,
                                     const std::string& deviceId)
@@ -216,9 +220,17 @@ class DeviceStatusHandler : public EventHandler
             return eventing::RcCode::succ;
         }
 
+        if (!isSeverity(event.messageRegistry.message.severity))
+        {
+            log_err("(%s)Invalid severity (%s), no health rollup.\n", errorId,
+                    event.messageRegistry.message.severity.c_str());
+            return eventing::RcCode::error;
+        }
+
         log_dbg("(%s)Needs DeviceStatus evaluation.\n", errorId);
         nlohmann::json names =
             getRollupDeviceNames(eventing::profile::deviceAssociation, event);
+        auto result = eventing::RcCode::succ;
         // names is an array of strings
         for (auto& jName : names)
         {
@@ -241,30 +253,6 @@ class DeviceStatusHandler : public EventHandler
                         jName.dump().c_str());
                 continue;
             }
-
-            log_dbg("(%s)Checking rollup device(%s) status cache.\n", errorId,
-                    name.c_str());
-            DeviceStatus::Device& dev = deviceStatus.getDevice(name);
-            if (dev.name.empty())
-            {
-                log_err("(%s)Failed to get DeviceStatus for device(%s)!\n",
-                        errorId, device);
-                continue;
-            }
-
-            log_dbg("(%s)DeviceStatus is valid(%s).", errorId,
-                    dev.name.c_str());
-
-            if (dev.Health > event.messageRegistry.message.severity)
-            {
-                log_dbg(
-                    "Lower severity event(%s), no need to update status of (%s).\n",
-                    errorId, dev.name.c_str());
-                return eventing::RcCode::succ;
-            }
-
-            log_err("Event(%s) severity >= cache, updating the cache.\n",
-                    errorId);
 
             nlohmann::json j;
 
@@ -295,38 +283,60 @@ class DeviceStatusHandler : public EventHandler
 
             log_dbg("json(%s): %s.\n", errorId, j.dump().c_str());
 
-            // Write back to file & update device status cache
-            std::lock_guard<std::mutex> guard(_mutex);
-            std::filesystem::create_directories(monevtDeviceStatusFSPath);
+            std::error_code fsEc;
+            std::filesystem::create_directories(monevtDeviceStatusFSPath, fsEc);
+            if (fsEc)
+            {
+                log_err("Create %s failed: %s!\n", monevtDeviceStatusFSPath,
+                        fsEc.message().c_str());
+                result = eventing::RcCode::error;
+                continue;
+            }
 
             std::string filePath =
-                monevtDeviceStatusFSPath + std::string("/") + dev.name;
+                monevtDeviceStatusFSPath + std::string("/") + name;
 
-            log_dbg("DevInfoFS path for device(%s): %s.\n", dev.name.c_str(),
+            log_dbg("DevInfoFS path for device(%s): %s.\n", name.c_str(),
                     filePath.c_str());
 
-            int rc = util::file_util::writeJson2File(filePath, j);
-#ifdef EVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM
-            auto& mrdInstance = event_tal::TalHealthMRD::getInstance();
-            mrdInstance.updateDeviceHealthAndRollup(
-                dev.name, j["Status"]["Health"], j["Status"]["HealthRollup"]);
-#endif
+            // Compare with the current device status and write back under
+            // one file lock, the file may be written by other threads or by
+            // standalone mode processes.
+            bool updated = false;
+            int rc = util::file_util::updateJsonFile(
+                filePath, [&](nlohmann::json& current) {
+                    std::string health;
+                    std::string healthRollup;
+                    if (getDeviceStatus(current, health, healthRollup) &&
+                        util::Severity(health) >
+                            event.messageRegistry.message.severity)
+                    {
+                        return false;
+                    }
+                    current = j;
+                    updated = true;
+                    return true;
+                });
 
             if (rc != 0)
             {
                 log_err("Save device (%s) status failed, rc = %d!\n",
-                        dev.name.c_str(), rc);
-                return eventing::RcCode::error;
+                        name.c_str(), rc);
+                result = eventing::RcCode::error;
+                continue;
             }
 
-            log_dbg("Save device (%s) status done.\n", dev.name.c_str());
+            if (!updated)
+            {
+                log_dbg(
+                    "Lower severity event(%s), no need to update status of (%s).\n",
+                    errorId, name.c_str());
+                continue;
+            }
 
-            // Update Rollup Device Health/Rollup after the devinfofs file
-            // updated successfully.
-            dev.Health = dev.HealthRollup =
-                event.messageRegistry.message.severity;
+            log_dbg("Save device (%s) status done.\n", name.c_str());
         }
-        return eventing::RcCode::succ;
+        return result;
     }
 
     /**
@@ -338,16 +348,221 @@ class DeviceStatusHandler : public EventHandler
     {
         auto now = std::chrono::system_clock::now();
         std::time_t now_t = std::chrono::system_clock::to_time_t(now);
-        std::tm* now_tm = std::gmtime(&now_t);
+        std::tm now_tm = {};
+        gmtime_r(&now_t, &now_tm);
 
         std::stringstream ss;
-        ss << std::put_time(now_tm, "%Y-%m-%dT%H:%M:%SZ");
+        ss << std::put_time(&now_tm, "%Y-%m-%dT%H:%M:%SZ");
 
         return ss.str();
     }
+};
+
+#if defined(EVENTING_SERVICE_DEVICE_STATUS_FS) &&                              \
+    defined(EVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM)
+/**
+ * @brief Watch devinfofs and publish device status written by any process,
+ * the daemon or standalone mode, to the shared memory. It is the only writer
+ * of device health to the shared memory.
+ *
+ * It must be used and destroyed on the thread running the io_context, and
+ * destroyed only after the io_context stops running.
+ */
+class DeviceStatusPublisher
+{
+  public:
+    explicit DeviceStatusPublisher(boost::asio::io_context& io) :
+        _stream(io), _retryTimer(io)
+    {}
+
+    DeviceStatusPublisher(const DeviceStatusPublisher&) = delete;
+    DeviceStatusPublisher& operator=(const DeviceStatusPublisher&) = delete;
+    DeviceStatusPublisher(DeviceStatusPublisher&&) = delete;
+    DeviceStatusPublisher& operator=(DeviceStatusPublisher&&) = delete;
+
+    /**
+     * @brief Start watching devinfofs and publish all devices of it, called
+     * after the shared memory is initialized. If the watch fails, it's retried
+     * until it succeeds.
+     */
+    void start()
+    {
+        recover();
+    }
+
+    /**
+     * @brief Publish all devices of devinfofs, called after the shared memory
+     * is initialized.
+     */
+    void publishAll()
+    {
+        std::error_code ec;
+        for (const auto& entry :
+             std::filesystem::directory_iterator(monevtDeviceStatusFSPath, ec))
+        {
+            if (entry.is_regular_file(ec))
+            {
+                publishDevice(entry.path().filename().string());
+            }
+        }
+    }
 
   private:
-    std::mutex _mutex;
+    static constexpr std::chrono::seconds retryInterval{10};
+
+    /**
+     * @brief Watch devinfofs with a new inotify instance and publish all
+     * devices, the updates while not watching are missed. Retry later on
+     * failure.
+     */
+    void recover()
+    {
+        _retryTimer.cancel();
+        boost::system::error_code ec;
+        _stream.close(ec);
+        if (!open())
+        {
+            _retryTimer.expires_after(retryInterval);
+            _retryTimer.async_wait([this](const boost::system::error_code& ec) {
+                if (!ec)
+                {
+                    recover();
+                }
+            });
+            return;
+        }
+        publishAll();
+    }
+
+    bool open()
+    {
+        int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (fd < 0)
+        {
+            logs_err("inotify_init1 failed, errno = %d!\n", errno);
+            return false;
+        }
+        std::error_code fsEc;
+        std::filesystem::create_directories(monevtDeviceStatusFSPath, fsEc);
+        if (fsEc)
+        {
+            logs_err("Create %s failed: %s!\n", monevtDeviceStatusFSPath,
+                     fsEc.message().c_str());
+        }
+        if (inotify_add_watch(fd, monevtDeviceStatusFSPath,
+                              IN_CLOSE_WRITE | IN_MOVED_TO) < 0)
+        {
+            logs_err("inotify_add_watch on %s failed, errno = %d!\n",
+                     monevtDeviceStatusFSPath, errno);
+            close(fd);
+            return false;
+        }
+        boost::system::error_code ec;
+        _stream.assign(fd, ec);
+        if (ec)
+        {
+            logs_err("Assign device status inotify fd failed: %s\n",
+                     ec.message().c_str());
+            close(fd);
+            return false;
+        }
+        watch();
+        return true;
+    }
+
+    void watch()
+    {
+        _stream.async_read_some(
+            boost::asio::buffer(_buffer),
+            std::bind_front(&DeviceStatusPublisher::onRead, this));
+    }
+
+    void onRead(const boost::system::error_code& ec, std::size_t length)
+    {
+        if (ec == boost::asio::error::operation_aborted)
+        {
+            return;
+        }
+        if (ec)
+        {
+            logs_err("Read device status events failed: %s\n",
+                     ec.message().c_str());
+            recover();
+            return;
+        }
+        if (!handleEvents(length))
+        {
+            recover();
+            return;
+        }
+        watch();
+    }
+
+    /**
+     * @brief Publish the devices of the events
+     *
+     * @return true - still watching; false - the watch is lost
+     */
+    bool handleEvents(std::size_t length)
+    {
+        std::size_t offset = 0;
+        while (offset + sizeof(inotify_event) <= length)
+        {
+            const auto* ev =
+                reinterpret_cast<const inotify_event*>(_buffer.data() + offset);
+            const std::size_t remaining =
+                length - offset - sizeof(inotify_event);
+            if (ev->len > remaining)
+            {
+                return false;
+            }
+            offset += sizeof(inotify_event) + ev->len;
+            // Events are dropped, the IN_IGNORED of a removed directory may be
+            // one of them
+            if (ev->mask & IN_Q_OVERFLOW)
+            {
+                return false;
+            }
+            // The directory is removed, watch the recreated one
+            if (ev->mask & IN_IGNORED)
+            {
+                return false;
+            }
+            if ((ev->mask & IN_ISDIR) || ev->len == 0)
+            {
+                continue;
+            }
+            const std::size_t nameLen = strnlen(ev->name, ev->len);
+            if (nameLen == 0)
+            {
+                continue;
+            }
+            publishDevice(std::string(ev->name, nameLen));
+        }
+        return true;
+    }
+
+    void publishDevice(const std::string& name)
+    {
+        nlohmann::json j;
+        std::string health;
+        std::string healthRollup;
+        if (!util::file_util::readJsonFile(
+                monevtDeviceStatusFSPath + std::string("/") + name, j) ||
+            !getDeviceStatus(j, health, healthRollup))
+        {
+            logs_dbg("No valid device status of (%s) to publish.\n",
+                     name.c_str());
+            return;
+        }
+        event_tal::TalHealthMRD::getInstance().updateDeviceHealthAndRollup(
+            name, health, healthRollup);
+    }
+
+    boost::asio::posix::stream_descriptor _stream;
+    boost::asio::steady_timer _retryTimer;
+    alignas(inotify_event) std::array<char, 4096> _buffer;
 };
+#endif
 
 } // namespace event_handler

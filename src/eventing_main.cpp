@@ -729,6 +729,14 @@ int main(int argc, char* argv[])
     {
         auto io = std::make_shared<boost::asio::io_context>();
 
+#if defined(EVENTING_SERVICE_DEVICE_STATUS_FS) &&                              \
+    defined(EVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM)
+        // Watch before publishing the existing devices and before the event
+        // threads start, so no devinfofs update is missed
+        event_handler::DeviceStatusPublisher deviceStatusPublisher(*io);
+        deviceStatusPublisher.start();
+#endif
+
         startWorkerThread(io);
 
         auto sdbusp =
