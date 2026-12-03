@@ -64,6 +64,11 @@ if get_option('device-status-fs').enabled()
 endif
 
 if get_option('device-status-shmem').enabled()
+    if not get_option('device-status-fs').enabled()
+        error(
+            'device-status-shmem requires device-status-fs: device health is published to shared memory from the device status files',
+        )
+    endif
     add_project_arguments(
         '-DEVENTING_SERVICE_DEVICE_STATUS_NVIDIA_SHMEM',
         language: lang,

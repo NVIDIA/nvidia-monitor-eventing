@@ -20,6 +20,9 @@
 #include "device_util.hpp"
 #include "log.hpp"
 
+#include <sys/types.h>
+
+#include <functional>
 #include <iostream>
 #include <map>
 #include <regex>
@@ -436,11 +439,32 @@ namespace file_util
 #define FLOCK_TIMEOUT 100 // msec
 #endif
 
+// Far above the size of a device status file, which is about 1 KB
+constexpr off_t maxJsonFileSize = 64 * 1024;
+
 /**
  * @brief Write file content with timed lock protection
  * @return 0 - succ; otherwise - fail
  */
 int writeJson2File(const std::string& filePath, const nlohmann::json& j);
+
+/**
+ * @brief Read json file content under a shared lock without waiting for it,
+ * the writer holding the lock notifies the update by closing the file
+ * @return true - succ; false - a symlink or not a regular file, larger than
+ * maxJsonFileSize, lock busy or invalid json
+ */
+bool readJsonFile(const std::string& filePath, nlohmann::json& j);
+
+/**
+ * @brief Read, update and write json file content under one timed exclusive
+ * lock. A missing, empty, oversized or invalid file is passed to the update
+ * as null. A symlink or a file that is not regular fails.
+ * @param update - modifies the content, returns false to skip the write
+ * @return 0 - succ; otherwise - fail
+ */
+int updateJsonFile(const std::string& filePath,
+                   const std::function<bool(nlohmann::json&)>& update);
 } // namespace file_util
 
 } // namespace util

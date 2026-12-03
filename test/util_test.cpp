@@ -18,6 +18,16 @@
 #include "nlohmann/json.hpp"
 #include "util.hpp"
 
+#include <fcntl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+
 #include <gtest/gtest.h>
 
 using namespace util;
@@ -429,4 +439,238 @@ TEST(writeJson2File, WriteFileOK)
 
     int rc = writeJson2File(file, j);
     EXPECT_EQ(rc, 0);
+}
+
+namespace
+{
+// Hold a lock on its own open file description, which conflicts with the
+// locks of readJsonFile and updateJsonFile even in the same process
+struct HeldLock
+{
+    int fd;
+    HeldLock(const std::string& filePath, short type)
+    {
+        fd = open(filePath.c_str(), O_RDWR | O_CLOEXEC);
+        EXPECT_GE(fd, 0);
+        if (fd < 0)
+        {
+            return;
+        }
+        struct flock fl = {};
+        fl.l_type = type;
+        fl.l_whence = SEEK_SET;
+        EXPECT_EQ(fcntl(fd, F_OFD_SETLK, &fl), 0);
+    }
+    ~HeldLock()
+    {
+        if (fd >= 0)
+        {
+            close(fd);
+        }
+    }
+};
+
+std::string testFile(const std::string& name)
+{
+    auto filePath = "/tmp/util_test_" + name;
+    std::filesystem::remove(filePath);
+    return filePath;
+}
+} // namespace
+
+TEST(JsonFile, UpdateCreatesFileAndReadBack)
+{
+    auto file = testFile("update_create");
+    int rc = updateJsonFile(file, [](nlohmann::json& j) {
+        EXPECT_TRUE(j.is_null());
+        j["Health"] = "Critical";
+        return true;
+    });
+    EXPECT_EQ(rc, 0);
+
+    nlohmann::json j;
+    EXPECT_TRUE(readJsonFile(file, j));
+    EXPECT_EQ(j["Health"], "Critical");
+    std::filesystem::remove(file);
+}
+
+TEST(JsonFile, UpdateModifiesExistingContent)
+{
+    auto file = testFile("update_modify");
+    ASSERT_EQ(writeJson2File(file, {{"Health", "OK"}, {"HealthRollup", "OK"}}),
+              0);
+    int rc = updateJsonFile(file, [](nlohmann::json& j) {
+        EXPECT_EQ(j["Health"], "OK");
+        j["Health"] = "Warning";
+        return true;
+    });
+    EXPECT_EQ(rc, 0);
+
+    nlohmann::json j;
+    EXPECT_TRUE(readJsonFile(file, j));
+    EXPECT_EQ(j["Health"], "Warning");
+    EXPECT_EQ(j["HealthRollup"], "OK");
+    std::filesystem::remove(file);
+}
+
+TEST(JsonFile, UpdateSkipsWriteWhenUpdateReturnsFalse)
+{
+    auto file = testFile("update_skip");
+    ASSERT_EQ(writeJson2File(file, {{"Health", "OK"}}), 0);
+    int rc = updateJsonFile(file, [](nlohmann::json& j) {
+        j["Health"] = "Critical";
+        return false;
+    });
+    EXPECT_EQ(rc, 0);
+
+    nlohmann::json j;
+    EXPECT_TRUE(readJsonFile(file, j));
+    EXPECT_EQ(j["Health"], "OK");
+    std::filesystem::remove(file);
+}
+
+TEST(JsonFile, UpdateKeepsContentOnFailedWrite)
+{
+    auto file = testFile("update_short_write");
+    ASSERT_EQ(writeJson2File(file, {{"Health", "Critical"}}), 0);
+
+    // Limit the file size to force a short write of the larger content
+    struct rlimit orig{};
+    ASSERT_EQ(getrlimit(RLIMIT_FSIZE, &orig), 0);
+    auto origHandler = signal(SIGXFSZ, SIG_IGN);
+    struct rlimit limit = orig;
+    limit.rlim_cur = 64;
+    ASSERT_EQ(setrlimit(RLIMIT_FSIZE, &limit), 0);
+    int rc = updateJsonFile(file, [](nlohmann::json& j) {
+        j["Health"] = "Warning";
+        j["Conditions"] = std::string(256, 'x');
+        return true;
+    });
+    setrlimit(RLIMIT_FSIZE, &orig);
+    signal(SIGXFSZ, origHandler);
+    EXPECT_EQ(rc, -4);
+
+    nlohmann::json j;
+    EXPECT_TRUE(readJsonFile(file, j));
+    EXPECT_EQ(j["Health"], "Critical");
+    std::filesystem::remove(file);
+}
+
+TEST(JsonFile, InvalidContent)
+{
+    auto file = testFile("invalid");
+    std::ofstream out(file);
+    out << "{not json";
+    out.close();
+    ASSERT_TRUE(out);
+
+    nlohmann::json j;
+    EXPECT_FALSE(readJsonFile(file, j));
+    int rc = updateJsonFile(file, [](nlohmann::json& j) {
+        EXPECT_TRUE(j.is_null());
+        j["Health"] = "OK";
+        return true;
+    });
+    EXPECT_EQ(rc, 0);
+    EXPECT_TRUE(readJsonFile(file, j));
+    EXPECT_EQ(j["Health"], "OK");
+    std::filesystem::remove(file);
+}
+
+TEST(JsonFile, ReadRejectsMissingAndNonRegularFile)
+{
+    nlohmann::json j;
+    EXPECT_FALSE(readJsonFile(testFile("missing"), j));
+
+    auto fifo = testFile("fifo");
+    ASSERT_EQ(mkfifo(fifo.c_str(), 0644), 0);
+    EXPECT_FALSE(readJsonFile(fifo, j));
+    EXPECT_EQ(updateJsonFile(fifo, [](nlohmann::json&) { return true; }), -3);
+    std::filesystem::remove(fifo);
+}
+
+TEST(JsonFile, RejectsSymlink)
+{
+    auto target = testFile("symlink_target");
+    ASSERT_EQ(writeJson2File(target, {{"Health", "OK"}}), 0);
+    auto link = testFile("symlink");
+    std::filesystem::create_symlink(target, link);
+
+    nlohmann::json j;
+    EXPECT_FALSE(readJsonFile(link, j));
+    bool called = false;
+    EXPECT_EQ(updateJsonFile(link,
+                             [&called](nlohmann::json&) {
+                                 called = true;
+                                 return true;
+                             }),
+              -2);
+    EXPECT_FALSE(called);
+
+    EXPECT_TRUE(readJsonFile(target, j));
+    EXPECT_EQ(j["Health"], "OK");
+    std::filesystem::remove(link);
+    std::filesystem::remove(target);
+}
+
+TEST(JsonFile, OversizedFile)
+{
+    auto file = testFile("oversized");
+    std::ofstream out(file);
+    out << "\"" << std::string(maxJsonFileSize, 'x') << "\"";
+    out.close();
+    ASSERT_TRUE(out);
+
+    nlohmann::json j;
+    EXPECT_FALSE(readJsonFile(file, j));
+    // Updated as invalid content
+    int rc = updateJsonFile(file, [](nlohmann::json& j) {
+        EXPECT_TRUE(j.is_null());
+        j["Health"] = "OK";
+        return true;
+    });
+    EXPECT_EQ(rc, 0);
+    EXPECT_TRUE(readJsonFile(file, j));
+    EXPECT_EQ(j["Health"], "OK");
+    std::filesystem::remove(file);
+}
+
+TEST(JsonFile, ReadDoesNotWaitForWriteLock)
+{
+    auto file = testFile("read_locked");
+    ASSERT_EQ(writeJson2File(file, {{"Health", "OK"}}), 0);
+    nlohmann::json j;
+    {
+        HeldLock lock(file, F_WRLCK);
+        auto start = std::chrono::steady_clock::now();
+        EXPECT_FALSE(readJsonFile(file, j));
+        // A read waiting for the lock would fail only after FLOCK_TIMEOUT
+        EXPECT_LT(std::chrono::steady_clock::now() - start,
+                  std::chrono::milliseconds(FLOCK_TIMEOUT));
+    }
+    EXPECT_TRUE(readJsonFile(file, j));
+
+    {
+        HeldLock lock(file, F_RDLCK);
+        EXPECT_TRUE(readJsonFile(file, j));
+    }
+    std::filesystem::remove(file);
+}
+
+TEST(JsonFile, UpdateTimesOutOnHeldLock)
+{
+    auto file = testFile("update_locked");
+    ASSERT_EQ(writeJson2File(file, {{"Health", "OK"}}), 0);
+    bool called = false;
+    {
+        HeldLock lock(file, F_RDLCK);
+        int rc = updateJsonFile(file, [&called](nlohmann::json&) {
+            called = true;
+            return true;
+        });
+        EXPECT_EQ(rc, -1);
+        EXPECT_FALSE(called);
+    }
+    EXPECT_EQ(updateJsonFile(file, [](nlohmann::json&) { return true; }), 0);
+    std::filesystem::remove(file);
 }
