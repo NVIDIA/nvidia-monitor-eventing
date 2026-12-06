@@ -6,6 +6,6 @@ Checks: '-*,
 
 CheckOptions: []
 
-HeaderFilterRegex: (?!^subprojects).*
+HeaderFilterRegex: ^(?!/usr/).*
 
 WarningsAsErrors: '*'
