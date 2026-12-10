@@ -1,4 +1,5 @@
 Checks: '-*,
+    clang-analyzer-cplusplus.NewDeleteLeaks,
     clang-analyzer-unix.Malloc,
     clang-analyzer-unix.Stream
     '

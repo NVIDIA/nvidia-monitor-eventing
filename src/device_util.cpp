@@ -124,7 +124,7 @@ std::string determineDeviceName(const std::string& objPattern,
 std::string getFirstDeviceTypePattern(const std::string& devicesPatterns)
 {
     std::vector<std::string> devices;
-    boost::split(devices, devicesPatterns, boost::is_any_of("/"));
+    boost::split(devices, devicesPatterns, [](char c) { return c == '/'; });
     return devices.front();
 }
 

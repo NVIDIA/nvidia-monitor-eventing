@@ -665,8 +665,9 @@ template <typename StringRange>
 BracketRange BracketRange::parse(const StringRange& range)
 {
     std::vector<std::string_view> elements;
-    boost::split(elements, range, boost::is_any_of("-"),
-                 boost::token_compress_off);
+    boost::split(
+        elements, range, [](char c) { return c == '-'; },
+        boost::token_compress_off);
     if (elements.size() == 1)
     {
         auto number = parseNonNegativeInt(elements[0]);
@@ -706,8 +707,9 @@ template <typename StringRange>
 BracketRangeMap BracketRangeMap::parse(const StringRange& range)
 {
     std::vector<std::string_view> elements;
-    boost::split(elements, range, boost::is_any_of(":"),
-                 boost::token_compress_off);
+    boost::split(
+        elements, range, [](char c) { return c == ':'; },
+        boost::token_compress_off);
     if (elements.size() == 1)
     {
         auto bracketRange = BracketRange::parse(elements[0]);
@@ -754,8 +756,9 @@ template <typename StringRange>
 BracketMap parseBracketMap(const StringRange& range)
 {
     std::vector<std::string_view> elements;
-    boost::split(elements, range, boost::is_any_of(","),
-                 boost::token_compress_off);
+    boost::split(
+        elements, range, [](char c) { return c == ','; },
+        boost::token_compress_off);
 
     // Single element: parse directly as a BracketRangeMap
     if (elements.size() == 1)
@@ -789,8 +792,9 @@ template <typename StringRange>
 IndexedBracketMap IndexedBracketMap::parse(const StringRange& range)
 {
     std::vector<std::string_view> elements;
-    boost::split(elements, range, boost::is_any_of("|"),
-                 boost::token_compress_off);
+    boost::split(
+        elements, range, [](char c) { return c == '|'; },
+        boost::token_compress_off);
 
     // Parse with BracketMap
     if (elements.size() == 1)
@@ -942,7 +946,9 @@ void DeviceIdPattern::separateTextAndBracketContents(
 {
     std::vector<StringType> result;
     // TODO
-    boost::algorithm::split(result, str, boost::algorithm::is_any_of("[]"));
+    boost::algorithm::split(result, str, [](char c) {
+        return c == '[' || c == ']';
+    });
     // in a properly structured pattern the number of elements should be odd
     if (result.size() % 2 == 1)
     {

@@ -276,7 +276,7 @@ class DeviceStatusHandler : public EventHandler
 
             std::vector<std::string> tokens;
             boost::algorithm::split(tokens, event.getStringMessageArgs(),
-                                    boost::is_any_of(","));
+                                    [](char c) { return c == ','; });
             for (auto& token : tokens)
             {
                 boost::algorithm::trim(token);

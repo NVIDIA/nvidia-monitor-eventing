@@ -737,7 +737,8 @@ void EventNode::setDeviceTypes(const json& js)
     if (js.is_string())
     {
         std::vector<std::string> elements;
-        boost::split(elements, js.get<std::string>(), boost::is_any_of("/"));
+        boost::split(elements, js.get<std::string>(),
+                     [](char c) { return c == '/'; });
         setDeviceTypes(elements);
     }
     else if (js.is_array())
@@ -857,7 +858,7 @@ std::vector<std::string> EventNode::separateFullDeviceName(
     std::vector<std::string> fullDevices;
     if (!fullName.empty())
     {
-        boost::split(fullDevices, fullName, boost::is_any_of("/"));
+        boost::split(fullDevices, fullName, [](char c) { return c == '/'; });
     }
     return fullDevices;
 }

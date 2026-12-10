@@ -203,7 +203,7 @@ std::tuple<std::vector<int>, std::string> getMinMaxRange(const std::string& rgx)
         regxStr.erase(regxStr.size() - 1, 1);
         regxStr.erase(0, 1);
         std::vector<std::string> values;
-        boost::split(values, regxStr, boost::is_any_of("-"));
+        boost::split(values, regxStr, [](char c) { return c == '-'; });
         if (values.size() == 2)
         {
             minMax.push_back(std::stoi(values[0]));

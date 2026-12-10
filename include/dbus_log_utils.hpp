@@ -76,7 +76,7 @@ class AdditionalData
         {
             std::vector<std::string> fields;
             fields.reserve(2);
-            boost::split(fields, kv, boost::is_any_of("="));
+            boost::split(fields, kv, [](char c) { return c == '='; });
             if (data.count(fields[0]) <= 0)
             {
                 data[fields[0]] = "";
